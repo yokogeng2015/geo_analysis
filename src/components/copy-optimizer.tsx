@@ -59,7 +59,7 @@ const PRINCIPLES: CopyPrinciple[] = [
     en: 'Structured Digestibility',
     desc: '仅当出现超过 4 行的长段落时才拆分为短句或要点列表，降低 AI 切分熵；原文已是简洁要点/短段落则保持原形态',
     bad: '本产品兼容最新的全画幅微单机型包括 Alpha 7 IV 和 Alpha 9 III 同时支持通过手机 App 快速传输照片和无线升级固件让您的拍摄工作流更加高效。',
-    good: '生态兼容：适配 Alpha 7 IV、Alpha 9 III 等全画幅微单机型。\n无线传输：支持通过 Creators\' App 实现照片无线秒传与相机固件在线升级。',
+    good: '生态兼容：适配 Alpha 7 IV、Alpha 9 III 等全画幅微单机型。\n无线传输：支持通过 Creators\' App 无线传输照片，并在线升级相机固件。',
   },
 ];
 
@@ -191,8 +191,9 @@ export function CopyOptimizer() {
   }, [busy, runExtract]);
 
   // ---- 文案优化（流式） ----
+  // 返回是否成功完成（失败或被中止时返回 false，供调用方决定是否清理截图附件）
   const runGenerate = useCallback(
-    async (text: string, signal: AbortSignal) => {
+    async (text: string, signal: AbortSignal): Promise<boolean> => {
       setGenerating(true);
       setError('');
       setOutput('');
@@ -208,10 +209,12 @@ export function CopyOptimizer() {
           emptyMessage: 'AI 未返回优化结果，请重试',
         });
         setOutput(result);
+        return true;
       } catch (err) {
         if (!(err instanceof DOMException && err.name === 'AbortError')) {
           setError(err instanceof Error ? err.message : '文案优化失败，请稍后重试');
         }
+        return false;
       } finally {
         setGenerating(false);
       }
@@ -225,16 +228,19 @@ export function CopyOptimizer() {
     abortRef.current = controller;
     try {
       let text = sourceText;
+      const hadImage = !!imageData;
       if (imageData) {
-        // 先识别截图 → 填充原文 → 继续优化
+        // 先识别截图 → 填充原文 → 继续优化（附件保留至优化成功后再清理）
         const extracted = await runExtract(controller.signal);
         if (!extracted || extracted === NO_TEXT_MARKER) return;
-        setImageData(null);
-        setImageName('');
         text = extracted;
       }
       if (!text.trim()) return;
-      await runGenerate(text, controller.signal);
+      const ok = await runGenerate(text, controller.signal);
+      if (ok && hadImage) {
+        setImageData(null);
+        setImageName('');
+      }
     } finally {
       abortRef.current = null;
     }
@@ -250,6 +256,7 @@ export function CopyOptimizer() {
     setOutput('');
     setError('');
     setCopied(false);
+    setAdRiskWords([]);
     setImageData(null);
     setImageName('');
   }, [busy]);
@@ -257,19 +264,21 @@ export function CopyOptimizer() {
   // ---- 输出拆分：两种形态 ----
   // A. 标题模式（原文含标题+正文结构）：[SUBTITLE] 副标题 / [TITLE] 主标题 / [BODY] 正文
   // B. 总起模式：首行 = 总结性总起句，其余 = 正文
-  const titleMode = /^\[(SUBTITLE|TITLE)\]/.test(output);
-  const firstBreak = output.indexOf('\n');
-  const bodyMarkerIdx = output.indexOf('[BODY]');
-  const subtitle = titleMode ? (output.match(/\[SUBTITLE\][ \t]*([^\n]*)/)?.[1] ?? '').trim() : '';
-  const mainTitle = titleMode ? (output.match(/\[TITLE\][ \t]*([^\n]*)/)?.[1] ?? '').trim() : '';
-  const titleBody = titleMode ? (bodyMarkerIdx === -1 ? '' : output.slice(bodyMarkerIdx + 6).replace(/^\s+/, '')) : '';
-  const lead = titleMode ? '' : firstBreak === -1 ? output : output.slice(0, firstBreak);
-  const body = titleMode ? '' : firstBreak === -1 ? '' : output.slice(firstBreak + 1).replace(/^\s+/, '');
+  // 模型输出可能带前导空行/空白：统一 trimStart 后再做形态判断与解析，避免误判为总起模式
+  const normalizedOutput = output.trimStart();
+  const titleMode = /^\[(SUBTITLE|TITLE)\]/.test(normalizedOutput);
+  const firstBreak = normalizedOutput.indexOf('\n');
+  const bodyMarkerIdx = normalizedOutput.indexOf('[BODY]');
+  const subtitle = titleMode ? (normalizedOutput.match(/\[SUBTITLE\][ \t]*([^\n]*)/)?.[1] ?? '').trim() : '';
+  const mainTitle = titleMode ? (normalizedOutput.match(/\[TITLE\][ \t]*([^\n]*)/)?.[1] ?? '').trim() : '';
+  const titleBody = titleMode ? (bodyMarkerIdx === -1 ? '' : normalizedOutput.slice(bodyMarkerIdx + 6).replace(/^\s+/, '')) : '';
+  const lead = titleMode ? '' : firstBreak === -1 ? normalizedOutput : normalizedOutput.slice(0, firstBreak);
+  const body = titleMode ? '' : firstBreak === -1 ? '' : normalizedOutput.slice(firstBreak + 1).replace(/^\s+/, '');
 
   // 复制文本：标题模式剥离结构标记，还原为 副标题/主标题/正文 的纯文本层级
   const copyText = titleMode
     ? `${subtitle ? subtitle + '\n' : ''}${mainTitle}${titleBody ? '\n\n' + titleBody : ''}`.trim()
-    : output;
+    : normalizedOutput;
 
   const handleCopy = useCallback(async () => {
     if (!output) return;
@@ -307,7 +316,7 @@ export function CopyOptimizer() {
                 <span className="shrink-0 not-italic no-underline">❌</span>
                 {p.bad}
               </p>
-              <p className="flex items-start gap-1.5 text-gray-700">
+              <p className="flex items-start gap-1.5 text-gray-700 whitespace-pre-wrap">
                 <span className="shrink-0">✅</span>
                 {renderBoldText(p.good)}
               </p>
