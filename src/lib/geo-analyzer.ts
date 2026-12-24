@@ -4,9 +4,52 @@ import type {
   CodeSuggestion,
   ComparisonPoint,
   DimensionScore,
+  ExtractionMeta,
   IntentGap,
 } from '@/types/geo';
 import { isMeaninglessAlt } from './code-optimizer';
+
+/**
+ * 有效字数：CJK（汉字/假名/谚文）逐字计数，非 CJK 按空白分词计数。
+ * 使中英文页面在同一个量纲下比较内容量。
+ */
+const CJK_CHAR_RE = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF]/g;
+
+export function countEffectiveChars(text: string): number {
+  if (!text) return 0;
+  const cjkCount = (text.match(CJK_CHAR_RE) || []).length;
+  const words = text
+    .replace(CJK_CHAR_RE, ' ')
+    .split(/[^A-Za-z0-9']+/)
+    .filter(Boolean).length;
+  return cjkCount + words;
+}
+
+/**
+ * 递归收集 JSON-LD 中所有 @type（支持 @graph 节点、数组型 @type、
+ * 以及任意嵌套对象中的 @type），避免因结构差异误报缺少 Schema。
+ */
+function collectSchemaTypes(node: unknown, out: Set<string>, depth = 0): void {
+  if (!node || typeof node !== 'object' || depth > 8) return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectSchemaTypes(item, out, depth + 1);
+    return;
+  }
+  const obj = node as Record<string, unknown>;
+  const t = obj['@type'];
+  if (typeof t === 'string') out.add(t);
+  else if (Array.isArray(t)) {
+    for (const x of t) if (typeof x === 'string') out.add(x);
+  }
+  for (const v of Object.values(obj)) collectSchemaTypes(v, out, depth + 1);
+}
+
+/** 判断文本是否以 CJK 为主（用于元数据长度阈值切换） */
+function isCjkPrimary(text: string): boolean {
+  if (!text) return false;
+  const cjk = (text.match(/[\u3400-\u4DBF\u4E00-\u9FFF]/g) || []).length;
+  return cjk * 3 > text.length; // CJK 字符占比 > 1/3 视为中文语境
+}
 
 export interface ParsedPage {
   url: string;
@@ -30,6 +73,7 @@ export interface ParsedPage {
   tables: string[];
   faqContent: { question: string; answer: string }[];
   textContent: string;
+  extractionMeta: ExtractionMeta;
 }
 
 async function fetchPage(url: string): Promise<string> {
@@ -119,20 +163,19 @@ export function parseHTML(html: string, url: string): ParsedPage {
     links.push({ href, text, isExternal });
   }
 
-  // Extract images
+  // Extract images：属性顺序无关（alt 可在 src 前）、兼容多行属性
   const images: { src: string; alt: string }[] = [];
-  const imgRegex = /<img[^>]*src=["']([^"']+)["'][^>]*alt=["']([^"']*?)["']/gi;
-  let imgMatch;
-  while ((imgMatch = imgRegex.exec(html)) !== null) {
-    images.push({ src: imgMatch[1], alt: imgMatch[2] });
-  }
-  // Also find images without alt
-  const imgNoAltRegex = /<img[^>]*src=["']([^"']+)["'][^>]*(?!.*alt=)/gi;
-  let imgNoAltMatch: RegExpExecArray | null;
-  while ((imgNoAltMatch = imgNoAltRegex.exec(html)) !== null) {
-    if (!images.find((i) => i.src === imgNoAltMatch![1])) {
-      images.push({ src: imgNoAltMatch[1], alt: '' });
-    }
+  const imgTagRegex = /<img\b([^>]*)>/gi;
+  let imgTagMatch: RegExpExecArray | null;
+  while ((imgTagMatch = imgTagRegex.exec(html)) !== null) {
+    const attrs = imgTagMatch[1];
+    const srcMatch = attrs.match(/(?:^|\s)src\s*=\s*["']([^"']+)["']/i);
+    if (!srcMatch) continue;
+    const src = srcMatch[1].trim();
+    const altMatch = attrs.match(/(?:^|\s)alt\s*=\s*["']([^"']*)["']/i);
+    // alt 属性缺失与 alt 为空均记为 ''（下游统一按无效处理），但缺失时保留标记位
+    const alt = altMatch ? altMatch[1].trim() : '';
+    images.push({ src, alt });
   }
 
   // Extract schema markup (JSON-LD)
@@ -202,11 +245,12 @@ export function parseHTML(html: string, url: string): ParsedPage {
 
   // Extract FAQ content (look for common FAQ patterns)
   const faqContent: { question: string; answer: string }[] = [];
-  const faqSchema = schemaMarkup.find(
-    (s) =>
-      (s as Record<string, unknown>)['@type'] === 'FAQPage' ||
-      (s as Record<string, unknown>)['@type'] === 'Question'
-  );
+  // 递归收集 @type（兼容 @graph 与数组型 @type），FAQPage 常嵌套在 @graph.mainEntity 中
+  const faqSchema = schemaMarkup.find((s) => {
+    const t = new Set<string>();
+    collectSchemaTypes(s, t);
+    return t.has('FAQPage') || t.has('Question');
+  });
   if (faqSchema && 'mainEntity' in faqSchema) {
     const entities = faqSchema.mainEntity as Array<{
       name?: string;
@@ -319,6 +363,38 @@ export function parseHTML(html: string, url: string): ParsedPage {
     html.includes('icon') ||
     /<link[^>]*rel=["'](icon|shortcut icon)["']/i.test(html);
 
+  // 记录提取质量元数据：识别 JS 渲染/内容藏于脚本的页面，防止维度误判
+  const effectiveCharCount = countEffectiveChars(textContent);
+  const extractionReasons: string[] = [];
+  let isLikelyTruncated = false;
+  const scriptDataRich =
+    /<script[^>]*>[\s\S]{2000,}?<\/script>/i.test(html) ||
+    /<script[^>]*type=["']application\/(?:ld\+)?json["'][^>]*>/i.test(html);
+  if (effectiveCharCount < 120 && (lists.length > 0 || tables.length > 0 || scriptDataRich)) {
+    isLikelyTruncated = true;
+    extractionReasons.push(
+      `可见文本仅 ${effectiveCharCount} 有效字，但页面存在列表/表格或大量脚本数据，内容可能藏在脚本中未渲染`
+    );
+  }
+  if (html.length > 60000 && effectiveCharCount < 400) {
+    isLikelyTruncated = true;
+    if (!extractionReasons.length) {
+      extractionReasons.push(
+        `页面 HTML 约 ${Math.round(html.length / 1024)}KB 但仅提取到 ${effectiveCharCount} 有效字，疑似 JS 渲染页面`
+      );
+    }
+  }
+  const extractionMeta: ExtractionMeta = {
+    confidence: isLikelyTruncated ? 'low' : effectiveCharCount < 300 ? 'medium' : 'high',
+    effectiveCharCount,
+    isLikelyTruncated,
+    reasons: isLikelyTruncated
+      ? extractionReasons
+      : effectiveCharCount < 300
+        ? ['有效内容较少，分析结论参考性中等']
+        : [],
+  };
+
   return {
     url,
     html,
@@ -341,6 +417,7 @@ export function parseHTML(html: string, url: string): ParsedPage {
     tables,
     faqContent,
     textContent,
+    extractionMeta,
   };
 }
 
@@ -431,23 +508,32 @@ function analyzeContentAccessibility(
       suggestions.push(
         '为 alt 无效的图片补充描述性 alt（描述图片内容与所在场景），将有效覆盖率提升至 90% 以上'
       );
-      score -= Math.round((invalidAlt / totalImages) * 50);
+      // alt 无效扣分上限 40（覆盖率比例计分）
+      score -= Math.round((invalidAlt / totalImages) * 40);
     }
   }
 
-  // Check content length
-  if (page.wordCount < 300) {
-    issues.push(
-      `页面文字内容仅 ${page.wordCount} 词，内容可能不够充分`
-    );
-    suggestions.push('增加页面的实质性文字内容，建议至少 300 词以上');
-    score -= 20;
+  // Check content length（有效字数：CJK 逐字 + 非 CJK 按词）
+  const effectiveChars = page.extractionMeta?.effectiveCharCount ?? countEffectiveChars(page.textContent);
+  if (effectiveChars < 300) {
+    if (page.extractionMeta?.isLikelyTruncated) {
+      // 低置信度：内容疑似藏于脚本/未渲染，字数项降级为提示，避免误杀
+      issues.push(
+        `可见文本仅 ${effectiveChars} 有效字，但页面存在脚本/结构化数据（疑似 JS 渲染），字数项暂不扣分`
+      );
+    } else {
+      issues.push(
+        `页面有效文字内容仅 ${effectiveChars} 字（中文逐字、英文按词），内容可能不够充分`
+      );
+      suggestions.push('增加页面的实质性文字内容，建议至少 300 有效字以上');
+      score -= 20;
+    }
   }
 
-  // Check for structured lists
-  if (page.lists.length === 0 && page.wordCount > 200) {
-    issues.push('内容中缺少结构化列表');
-    suggestions.push('使用 <ul>/<ol> 列表来组织要点信息，提升可读性');
+  // Check for structured lists / tables（表格同样属于可提取的结构化容器）
+  if (page.lists.length === 0 && page.tables.length === 0 && effectiveChars > 200) {
+    issues.push('内容中缺少结构化列表或表格');
+    suggestions.push('使用 <ul>/<ol> 列表或 <table> 表格来组织要点信息，提升可读性');
     score -= 10;
   }
 
@@ -460,6 +546,7 @@ function analyzeContentAccessibility(
     score: Math.max(0, score),
     issues,
     suggestions,
+    lowConfidence: page.extractionMeta?.isLikelyTruncated || undefined,
   };
 }
 
@@ -559,23 +646,23 @@ function analyzeEntitySchema(
     );
     score -= 40;
   } else {
-    const types = page.schemaMarkup.map(
-      (s) => (s as Record<string, unknown>)['@type']
-    );
+    // 递归收集 @type（兼容 @graph 与数组型 @type）
+    const types = new Set<string>();
+    page.schemaMarkup.forEach((s) => collectSchemaTypes(s, types));
 
-    if (!types.includes('Organization') && !types.includes('WebSite')) {
+    if (!types.has('Organization') && !types.has('WebSite')) {
       issues.push('缺少 Organization 或 WebSite 类型的 Schema');
       suggestions.push('添加 Organization 或 WebSite Schema 来定义网站身份');
       score -= 15;
     }
 
-    if (!types.includes('BreadcrumbList')) {
+    if (!types.has('BreadcrumbList')) {
       issues.push('缺少 BreadcrumbList Schema');
       suggestions.push('添加面包屑导航 Schema 帮助搜索引擎理解页面层级');
       score -= 10;
     }
 
-    if (!types.includes('FAQPage') && page.faqContent.length === 0) {
+    if (!types.has('FAQPage') && page.faqContent.length === 0) {
       issues.push('缺少 FAQ Schema');
       suggestions.push(
         '如果页面有问答内容，添加 FAQPage Schema 增强 AI 理解'
@@ -679,28 +766,42 @@ function analyzeMetadataAISignals(
   const suggestions: string[] = [];
   let score = 100;
 
-  // Check title
+  // Check title（CJK 语境建议 25-30 字，英文 50-60 字符）
+  const cjkMeta = isCjkPrimary(page.title) || isCjkPrimary(page.metaDescription);
+  const titleMaxLen = cjkMeta ? 30 : 60;
   if (!page.title) {
     issues.push('页面缺少 title 标签');
     suggestions.push('添加描述性的 title 标签，控制在 50-60 字符内');
     score -= 25;
-  } else if (page.title.length > 60) {
-    issues.push(`title 过长 (${page.title.length} 字符)，可能被截断`);
-    suggestions.push('将 title 控制在 50-60 字符以内');
+  } else if (page.title.length > titleMaxLen) {
+    issues.push(
+      `title 过长 (${page.title.length} ${cjkMeta ? '字' : '字符'})，可能被截断`
+    );
+    suggestions.push(
+      cjkMeta ? '将 title 控制在 25-30 字以内' : '将 title 控制在 50-60 字符以内'
+    );
     score -= 5;
   }
 
-  // Check meta description
+  // Check meta description（CJK 语境 ≥ 60 字且 ≤ 120 字为宜）
   if (!page.metaDescription) {
     issues.push('缺少 meta description');
     suggestions.push(
       '添加 meta description，控制在 150-160 字符，包含核心关键词'
     );
     score -= 20;
-  } else if (page.metaDescription.length < 70) {
+  } else if (page.metaDescription.length < (cjkMeta ? 60 : 70)) {
     issues.push('meta description 过短，未充分利用展示空间');
-    suggestions.push('扩展 meta description 到 150-160 字符');
+    suggestions.push(
+      cjkMeta
+        ? '扩展 meta description 到 60-120 字'
+        : '扩展 meta description 到 150-160 字符'
+    );
     score -= 10;
+  } else if (cjkMeta && page.metaDescription.length > 160) {
+    issues.push('meta description 过长，超出搜索结果摘要展示范围');
+    suggestions.push('精简 meta description 到 120 字以内，突出核心卖点');
+    score -= 5;
   }
 
   // Check OG tags
@@ -719,7 +820,7 @@ function analyzeMetadataAISignals(
     page.html.includes('llms.txt') ||
     page.html.includes('ai-summary') ||
     page.html.includes('data-ai') ||
-    page.metaDescription.length > 100;
+    page.metaDescription.length > (cjkMeta ? 60 : 100);
 
   if (!hasAIFriendly) {
     issues.push('缺少面向 AI 引擎的优化信号');
@@ -852,9 +953,11 @@ function analyzeFeatureExplainability(
     page.textContent.toLowerCase().includes('how to') ||
     page.textContent.toLowerCase().includes('如何') ||
     page.textContent.toLowerCase().includes('教程') ||
-    page.schemaMarkup.some(
-      (s) => (s as Record<string, unknown>)['@type'] === 'HowTo'
-    );
+    page.schemaMarkup.some((s) => {
+      const t = new Set<string>();
+      collectSchemaTypes(s, t);
+      return t.has('HowTo');
+    })
 
   if (!hasHowTo) {
     issues.push('缺少 How-to 类型的内容');
@@ -864,10 +967,11 @@ function analyzeFeatureExplainability(
     score -= 15;
   }
 
-  // Check content depth
-  if (page.wordCount < 500) {
+  // Check content depth（有效字数：CJK 逐字 + 非 CJK 按词）
+  const effectiveChars = page.extractionMeta?.effectiveCharCount ?? countEffectiveChars(page.textContent);
+  if (effectiveChars < 500) {
     issues.push(
-      `内容仅 ${page.wordCount} 词，功能解释深度不足`
+      `内容仅 ${effectiveChars} 有效字，功能解释深度不足`
     );
     suggestions.push('扩展功能说明内容，提供使用场景和详细解释');
     score -= 15;
@@ -1219,8 +1323,9 @@ function generateIntentGaps(page: ParsedPage): IntentGap[] {
   }
 
   // ===== 意图 2：代际/同级对比（选购决策核心）=====
+  // "升级/提升"为高频营销词，单独出现不构成对比证据；收紧为明确的对比表述
   const hasGenCompare =
-    /vs\.?|versus|对比|相比|比较|升级|上一代|前代|区别|提升/.test(text) ||
+    /vs\.?|versus|对比|相比|比较|区别|上一代|前代|值得升级|升级为|新一代|compared/i.test(text) ||
     page.tables.some((t) => /对比|比较|参数|spec|compare|vs/i.test(t));
   if (!hasGenCompare) {
     gaps.push({
@@ -1234,9 +1339,12 @@ function generateIntentGaps(page: ParsedPage): IntentGap[] {
   }
 
   // ===== 意图 3：同类替代品对比（横评意图）=====
+  // 表格需包含对比性内容才算证据（任意表格都算会导致误判）
   const hasAltCompare =
-    /替代|同类|同级|竞品|同价位| alternatives |recommend/i.test(text) ||
-    page.tables.length > 0;
+    /替代|同类|同级|竞品|同价位|\balternatives?\b|recommend/i.test(text) ||
+    page.tables.some((t) =>
+      /对比|比较|横评|竞品|同类|alternative|competitor|vs/i.test(t)
+    );
   if (!hasAltCompare && gaps.length < 3) {
     gaps.push({
       topic: '缺少【同价位/同类替代品】的横向对比说明',
@@ -1877,6 +1985,7 @@ export function analyzeParsedPage(
     technicalGEO: technicalResult,
     contentGEO: contentResult,
     analyzedAt: new Date().toISOString(),
+    extractionMeta: page.extractionMeta,
   };
 }
 
@@ -2273,6 +2382,7 @@ export function generateComparisonPoints(
           ? '主站文本多为广告宣传词（Marketing Claims）。在 AI 的语义分析中，这类修饰词属于低信息量的无意图文本，不会被判定为有效场景。'
           : '主站缺少"场景 + 功能"的绑定描述，AI 难以将其匹配到具体使用场景的提问。',
       rewrite: buildScenarioRewrite(productName, mainMarketing, compScenarios[0]),
+      evidenceSource: '场景化描述原文（按"场景 → 功能响应"链过滤页脚噪声后选取）',
     });
   }
 
@@ -2294,6 +2404,7 @@ export function generateComparisonPoints(
           ? '主站虽有部分数据，但量化密度明显低于竞品，AI 引用时信息量不足。'
           : '主站缺少量化数据，功能描述依赖形容词，AI 难以将其作为事实依据引用。',
       rewrite: buildQuantRewrite(productName, compQuant),
+      evidenceSource: '量化数据原文（含具体数值 + 测试条件的可验证事实）',
     });
   }
 
@@ -2312,6 +2423,7 @@ export function generateComparisonPoints(
       mainAnalysis:
         '主站内容以功能罗列为主，未覆盖用户痛点表述，在"怎么办/如何解决"类提问中几乎不会被命中。',
       rewrite: buildPSRewrite(productName),
+      evidenceSource: '竞品痛点-方案叙事原文（主站未检出任何痛点表述）',
     });
   }
 
@@ -2330,6 +2442,7 @@ export function generateComparisonPoints(
       mainAnalysis:
         '主站大量使用情绪化修饰词堆砌卖点，属于低熵文本；AI 无法从"轻盈""稳固"中提取可验证的场景证据。',
       rewrite: buildScenarioRewrite(productName, freshMarketing, freshCompScenario),
+      evidenceSource: '己方宣传词原文（主站提取）/ 竞品场景描述原文（对照）',
     });
   }
 
@@ -2345,6 +2458,7 @@ export function generateComparisonPoints(
       mainAnalysis:
         '主站没有 FAQ 结构，用户高频问题只能从长段落中自行推断，AI 提取成本高、命中概率低。',
       rewrite: buildFaqRewrite(productName),
+      evidenceSource: '竞品 FAQ 问答内容（faqContent 提取结果，含 DOM 兜底）',
     });
   }
 
@@ -2359,6 +2473,7 @@ export function generateComparisonPoints(
       competitorAnalysis: `对方页面包含 ${compStepCount} 组列表结构，操作说明被组织为可逐条引用的步骤链。`,
       mainAnalysis: `主站仅有 ${mainStepCount} 组列表，操作说明以长段落呈现，AI 提取步骤时需自行切分，容易丢失关键细节。`,
       rewrite: buildStepsRewrite(productName),
+      evidenceSource: '双方页面 <ul>/<ol> 列表结构数量统计',
     });
   }
 

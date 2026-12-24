@@ -947,6 +947,7 @@ export default function Home() {
         onClose={() => setShowOptModal(false)}
         productName={optProductName}
         gaps={optGaps}
+        extractionMeta={result?.main?.extractionMeta}
       />
 
       {/* Off-screen PDF layout for export (charts + dimension details) */}

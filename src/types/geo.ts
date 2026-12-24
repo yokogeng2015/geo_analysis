@@ -1,3 +1,13 @@
+// 提取质量元数据：标识本次分析的内容可信度（JS 渲染/内容藏于脚本时会降级）
+export type ExtractionConfidence = 'high' | 'medium' | 'low';
+
+export interface ExtractionMeta {
+  confidence: ExtractionConfidence;
+  effectiveCharCount: number; // CJK 逐字计数 + 非 CJK 按词计数
+  isLikelyTruncated: boolean; // 疑似内容未渲染/截断（低置信度）
+  reasons: string[]; // 触发降级的具体原因
+}
+
 export interface DimensionScore {
   name: string;
   score: number; // 0-100
@@ -5,6 +15,7 @@ export interface DimensionScore {
   suggestions: string[];
   contentSnippet?: string; // 1-2 lines of actual content from the page
   intentGaps?: IntentGap[]; // 用户高频意图缺口分析（Comparison Context 专用）
+  lowConfidence?: boolean; // 该维度结论受提取质量影响，仅供参考
 }
 
 // 用户高频意图缺口（Prompt Intent Gap Analysis）
@@ -26,6 +37,7 @@ export interface ComparisonPoint {
   mainText?: string; // 🔴 己方劣势文本原文（堆砌式/广告化文案）
   mainAnalysis?: string; // 问题诊断：为什么属于低熵/营销修饰词
   rewrite?: string; // 💡 推荐优化改写方案（标准 GEO 范例文案）
+  evidenceSource?: string; // 证据来源标注（如"场景化描述原文"/"量化数据原文"/"结构化步骤"）
 }
 
 export interface CodeSuggestion {
@@ -49,6 +61,7 @@ export interface AnalysisResult {
   technicalGEO: CategoryResult;
   contentGEO: CategoryResult;
   analyzedAt: string;
+  extractionMeta?: ExtractionMeta; // 内容提取质量元数据
 }
 
 export const TECHNICAL_DIMENSIONS = [
@@ -81,7 +94,7 @@ export const CONTENT_DIMENSIONS = [
 export const CONTENT_DIMENSIONS_CN: Record<string, string> = {
   'Product Facts': '产品信息/准确性',
   'Feature Explainability': '功能/卖点描述',
-  'User Intent/Q&A': '用户意图/问答',
+  'User Intent / Q&A': '用户意图/问答',
   'Use Cases': '使用场景',
   'Comparison Context': '定位/对比/选择依据',
   'Evidence & Trust': '数据/可信度',

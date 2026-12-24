@@ -12,6 +12,7 @@
  */
 import {
   analyzeParsedPage,
+  countEffectiveChars,
   parseHTML,
   type ParsedPage,
 } from './geo-analyzer';
@@ -21,7 +22,7 @@ import {
   isMeaninglessAlt,
 } from './code-optimizer';
 
-export { analyzeParsedPage, parseHTML, analyzeHTMLCode, generateFaqSchema, isMeaninglessAlt };
+export { analyzeParsedPage, countEffectiveChars, parseHTML, analyzeHTMLCode, generateFaqSchema, isMeaninglessAlt };
 export type { ParsedPage };
 
 const scope = globalThis as unknown as Record<string, unknown>;
@@ -29,6 +30,7 @@ const scope = globalThis as unknown as Record<string, unknown>;
 scope.GeoAnalyzer = {
   parseHTML,
   analyzeParsedPage,
+  countEffectiveChars,
   analyzeHTMLCode,
   generateFaqSchema,
   isMeaninglessAlt,

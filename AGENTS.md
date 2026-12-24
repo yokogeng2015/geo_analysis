@@ -35,7 +35,7 @@ src/
 │   ├── copy-optimizer.tsx      # 文案优化组件（4 大 GEO 原则 + 流式重写）
 │   ├── alt-issue-item.tsx      # Alt 问题项（左侧缩略图点击放大 + AI 识图勾选框，memoized + 防抖）
 │   ├── image-describe-panel.tsx # 直接识图面板（上传/Ctrl+V 粘贴/拖拽任意图片 → 流式生成描述）
-│   └── optimization-modal.tsx  # Comparison Context 优化弹窗
+│   └── optimization-modal.tsx  # Comparison Context 优化弹窗（低置信度提示条 / Escape 关闭 / 剪贴板失败反馈）
 ├── lib/
 │   ├── geo-analyzer.ts         # GEO 分析引擎核心逻辑（纯 TS，浏览器/Node 双端通用）
 │   ├── code-optimizer.ts       # HTML 代码优化分析（alt 检测增强）
@@ -57,7 +57,7 @@ src/
 
 ## 静态版（docs/，GitHub Pages）
 - **双端同源引擎**：geo-analyzer.ts 与 code-optimizer.ts 为纯 TS（无 Node API），同一份代码服务 `/api/analyze`（analyzeUrl）与浏览器（parseHTML + analyzeParsedPage）
-- **导出面**（static-entry.ts → window.GeoAnalyzer）：parseHTML(html, url) / analyzeParsedPage(page, url?) / analyzeHTMLCode(html) / generateFaqSchema(qa) / isMeaninglessAlt(alt)
+- **导出面**（static-entry.ts → window.GeoAnalyzer）：parseHTML(html, url) / analyzeParsedPage(page, url?) / countEffectiveChars(text) / analyzeHTMLCode(html) / generateFaqSchema(qa) / isMeaninglessAlt(alt)
 - **引擎改动同步义务**：修改 geo-analyzer.ts 或 code-optimizer.ts 后必须重跑 `pnpm run build:static`，否则静态版与主站行为漂移
 - **docs/index.html 三 Tab**：①页面分析（URL 经公共 CORS 代理抓取，allorigins/codetabs/corsproxy 依次尝试，粘贴 HTML 兜底）②代码优化（analyzeHTMLCode 纯本地）③AI 工具（火山方舟 OpenAI 兼容接口浏览器直连，Key 存 localStorage，可选）
 - **GitHub Pages 启用**：仓库 Settings → Pages → Deploy from a branch → main + /docs 目录
@@ -66,14 +66,18 @@ src/
 1. **URL 输入与分析**: 用户输入 URL，后端抓取页面 HTML 并分析
 2. **Technical GEO 分析**: Crawlability / Content Accessibility / Semantic Structure / Entity & Schema / Internal Context / Metadata & AI Signals
    - **维度去重原则**：H1 唯一归属 Semantic Structure（缺失 -20 / 多个 H1 -10），Content Accessibility 不再评 H1
-   - **Content Accessibility**：聚焦 alt 有效性（按覆盖率比例计分，权重 50：`score -= round(无效数/总数 * 50)`，有效 = alt 存在且非 isMeaninglessAlt，与代码优化 tab 同一标准）+ 文字量（<300 词 -20）+ 结构化列表（-10）
+   - **Content Accessibility**：聚焦 alt 有效性（按覆盖率比例计分，权重 40：`score -= round(无效数/总数 * 40)`，有效 = alt 存在且非 isMeaninglessAlt，与代码优化 tab 同一标准）+ 有效字数（countEffectiveChars：CJK 逐字 + 非 CJK 按词，<300 有效字 -20，低置信度时豁免扣分仅提示）+ 结构化容器（列表与表格均计入，均缺失且 >200 有效字 -10）
+   - **提取质量元数据（parseHTML.extractionMeta）**：`{ confidence: high|medium|low, effectiveCharCount, isLikelyTruncated, reasons }`；effectiveCharCount < 120 且存在列表/表格/大脚本数据，或 HTML >60KB 但有效字 <400 → isLikelyTruncated（confidence=low），AnalysisResult.extractionMeta 透传给前端，optimization-modal 据此显示低置信度提示条，Content Accessibility 维度标记 lowConfidence
+   - **JSON-LD 解析（collectSchemaTypes）**：递归收集 @graph、数组型 @type 及任意嵌套对象的 @type（深度上限 8），Entity & Schema / FAQ 检测 / HowTo 检测统一使用，避免结构差异误报
+   - **CJK 元数据阈值**：Metadata & AI Signals 按中文语境切换（title >30 字、description <60 字 / >160 字；英文维持 60/70/100），AI-friendly 信号判定 description >60 字（CJK）
+   - **img 提取**：alt 与 src 顺序无关、兼容多行属性（按属性独立匹配，`(?:^|\s)` 前缀防 data-src 误配）
    - **Semantic Structure**：H1/H2/H3 层级 + 多 H1 检查 + HTML5 语义标签 + 层级跳跃
 3. **Content GEO 分析**: Product Facts / Feature Explainability / User Intent / Q&A / Use Cases / Comparison Context / Evidence & Trust
 4. **雷达图可视化**: 使用 Chart.js 渲染两个雷达图（支持多站点对比叠加）
 5. **代码优化建议**: 使用 react-syntax-highlighter 展示优化代码，原始代码可折叠
 6. **代码优化模式**: 粘贴 HTML body，检测 alt 属性问题和 FAQ Schema 缺失；支持 AI 识图生成 alt（输入型号名后，多模态 LLM 识别图片内容并按 Apple 官网风格生成描述）
 9. **文案优化模式（优化文案 tab）**: 粘贴描述文字，AI 按 4 大 GEO 原则重写（结论先行 / 场景驱动映射 / 实体精确 / 结构化易读），SSE 流式输出，原文参数原样保留
-7. **竞品对比分析**: 基于双方页面真实内容生成对比点（场景化叙事 / 量化数据 / 结构化步骤），引用具体原文并解释 AI 理解差异
+7. **竞品对比分析**: 基于双方页面真实内容生成对比点（场景化叙事 / 量化数据 / 结构化步骤），引用具体原文并解释 AI 理解差异；每个对比点带 `evidenceSource` 标注证据来源类型
 8. **PDF 导出**: 使用 html-to-image（浏览器原生 SVG foreignObject 渲染）导出完整报告，完美支持 Tailwind v4 的 oklch/lab 颜色
 
 ## 注意事项
@@ -81,6 +85,7 @@ src/
 - **FAQ 内容提取（parseHTML.faqContent）**：优先 FAQPage JSON-LD schema；无 schema 时按 4 层 DOM 模式兜底（互斥，取第一个命中层）：①`<details>/<summary>` 折叠面板 ②`<dl>` 的 dt/dd 配对 ③class 同时含 faq 与 item/listitem/entry 的列表项内 question/answer 标记位置配对（如索尼 feature-faq-listitem）④id/class 含 faq 的容器内「问句标题（? 结尾）+ 相邻内容」启发式；上限 20 条，question≤200 字、answer≥5 字防误报
 - **文本提取（collectContentTexts）**：SPA 页面数据常藏在 script JSON 和标签属性（如华为的 `<input data-xxx="JSON">`）中，提取路径包括：可见段落/列表 → script 块 → 属性值 JSON → body JSON 兜底；处理时先解码实体（`&#34;`/`&lt;`）再反转义 `\"`，避免破坏标签边界
 - **引文清洗**：findScenarioTexts/findQuantTexts 通过 FOOTER_NOISE 过滤页脚/客服/备案噪声，按长度+信息密度评分排序，确保引用真实完整句子
+- **意图缺口检测（generateIntentGaps）**：对比类关键词收紧——"升级/提升"等高频营销词单独出现不构成对比证据（需"值得升级/升级为/新一代/compared"等明确表述）；表格需内容含对比词才算横评证据（任意表格都算会误判）
 - 竞品对比点数据由 `generateComparisonPoints` 生成，API 返回 `comparisonPoints: Record<compUrl, ComparisonPoint[]>`
 - 代码建议组件使用深色主题，优化代码有左侧彩色边框区分
 - 原始代码默认折叠，点击可展开
